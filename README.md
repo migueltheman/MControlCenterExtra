@@ -69,7 +69,7 @@ Device support relies on the Linux kernel driver [**msi-ec**](https://github.com
 
 1. Clone or download this repository:
    ```bash
-   git clone https://github.com/SirEntr0pyy/MControlCenterExtra.git
+   git clone https://github.com/migueltheman/MControlCenterExtra.git
    cd MControlCenterExtra
    ```
 2. Unpack the installer bundle:
@@ -149,5 +149,5 @@ Laptops with per-key or multi-zone RGB keyboards interface over USB. For full RG
 ## Credits & License
 
 - Upstream project by [Dmitry Serov](https://github.com/dmitry-s93/MControlCenter).
-- Enhanced and maintained by [SirEntr0pyy](https://github.com/SirEntr0pyy/MControlCenterExtra).
+- Enhanced and maintained by [migueltheman](https://github.com/migueltheman/MControlCenterExtra).
 - Distributed under the [GNU General Public License v3 (GPL-3.0)](LICENSE).
