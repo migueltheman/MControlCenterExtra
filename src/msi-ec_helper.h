@@ -115,6 +115,10 @@ public:
 
 private:
     QDBusInterface *iface;
+    mutable QString cachedFWVersion;
+    mutable QString cachedFWReleaseDate;
+    mutable QList<shift_mode> cachedAvailableShiftModes;
+    mutable QList<fan_mode> cachedAvailableFanModes;
     void printError(QDBusError const &error) const;
 
     template <typename T>

@@ -18,10 +18,76 @@
 
 #include "mainwindow.h"
 #include "./ui_mainwindow.h"
+#include "helper.h"
 #include "operate.h"
 #include "settings.h"
+#include <QFile>
 #include <QTimer>
 #include <QMessageBox>
+
+static inline QString readSysfsDirect(const QString &path) {
+    if (QFile file(path); file.open(QIODevice::ReadOnly))
+        return QString::fromUtf8(file.readAll()).trimmed();
+    return QString();
+}
+
+void TelemetryWorker::poll(bool pollKeyboardBrightness, bool hasEcSys) {
+    TelemetrySnapshot snap;
+    snap.ecSysLoaded = hasEcSys;
+    snap.msiEcLoaded = QFile::exists("/sys/devices/platform/msi-ec/fw_version");
+
+    if (snap.msiEcLoaded) {
+        if (QString cap = readSysfsDirect("/sys/class/power_supply/BAT1/capacity"); !cap.isEmpty())
+            snap.batteryCharge = cap.toInt();
+
+        if (QString thr = readSysfsDirect("/sys/class/power_supply/BAT1/charge_control_end_threshold"); !thr.isEmpty())
+            snap.batteryThreshold = thr.toInt();
+
+        QString status = readSysfsDirect("/sys/class/power_supply/BAT1/status");
+        if (status == "Charging")
+            snap.chargingStatus = charging_state::battery_charging;
+        else if (status == "Discharging")
+            snap.chargingStatus = charging_state::battery_discharging;
+        else if (status == "Not charging")
+            snap.chargingStatus = charging_state::battery_not_charging;
+        else if (status == "Full")
+            snap.chargingStatus = charging_state::battery_fully_charged;
+
+        if (QString cpuTemp = readSysfsDirect("/sys/devices/platform/msi-ec/cpu/realtime_temperature"); !cpuTemp.isEmpty())
+            snap.cpuTemp = cpuTemp.toInt();
+
+        if (QFile::exists("/sys/devices/platform/msi-ec/gpu/realtime_temperature")) {
+            if (QString gpuTemp = readSysfsDirect("/sys/devices/platform/msi-ec/gpu/realtime_temperature"); !gpuTemp.isEmpty())
+                snap.gpuTemp = gpuTemp.toInt();
+        }
+
+        QString fanModeStr = readSysfsDirect("/sys/devices/platform/msi-ec/fan_mode");
+        if (fanModeStr == "auto")
+            snap.fanMode = fan_mode::auto_fan_mode;
+        else if (fanModeStr == "silent")
+            snap.fanMode = fan_mode::silent_fan_mode;
+        else if (fanModeStr == "basic")
+            snap.fanMode = fan_mode::basic_fan_mode;
+        else if (fanModeStr == "advanced")
+            snap.fanMode = fan_mode::advanced_fan_mode;
+
+        if (QFile::exists("/sys/devices/platform/msi-ec/gpu/realtime_fan_speed")) {
+            if (QString gpuFan = readSysfsDirect("/sys/devices/platform/msi-ec/gpu/realtime_fan_speed"); !gpuFan.isEmpty())
+                snap.fan2Speed = gpuFan.toInt();
+        }
+
+        if (pollKeyboardBrightness && QFile::exists("/sys/class/leds/msiacpi::kbd_backlight/brightness")) {
+            if (QString kb = readSysfsDirect("/sys/class/leds/msiacpi::kbd_backlight/brightness"); !kb.isEmpty())
+                snap.keyboardBrightness = kb.toInt();
+        }
+
+        if (QFile::exists("/sys/devices/platform/msi-ec/webcam"))
+            snap.webCamState = (readSysfsDirect("/sys/devices/platform/msi-ec/webcam") == "on");
+    }
+
+    snap.valid = true;
+    emit snapshotReady(snap);
+}
 
 Operate operate;
 PowerMonitor powerMonitor;
@@ -159,13 +225,26 @@ MainWindow::MainWindow(QWidget *parent)
                                                                "Check the <About> page for more info."));
     }
 
-    if (!operate.isEcSysModuleLoaded() && !operate.loadEcSysModule())
-        QMessageBox::critical(nullptr, this->windowTitle(), tr("The ec_sys module couldn't be detected, it might be required to control the fans."));
+    ecSysLoadedCache = operate.isEcSysModuleLoaded();
+    if (!ecSysLoadedCache) {
+        ecSysLoadedCache = operate.loadEcSysModule();
+        if (!ecSysLoadedCache)
+            QMessageBox::critical(nullptr, this->windowTitle(), tr("The ec_sys module couldn't be detected, it might be required to control the fans."));
+    }
 
     operate.attachMuteLed();
 
-    if(operate.updateEcData())
-        updateData();
+    qRegisterMetaType<TelemetrySnapshot>("TelemetrySnapshot");
+    telemetryWorker = new TelemetryWorker;
+    telemetryWorker->moveToThread(&telemetryThread);
+    connect(&telemetryThread, &QThread::finished, telemetryWorker, &QObject::deleteLater);
+    connect(telemetryWorker, &TelemetryWorker::snapshotReady, this, &MainWindow::onTelemetryReady);
+    telemetryThread.start();
+
+    connect(operate.getHelper(), &Helper::ecDataUpdated, this, &MainWindow::onEcDataUpdated);
+    connect(operate.getHelper(), &Helper::fanSpeedUpdated, this, &MainWindow::onFanSpeedUpdated);
+
+    operate.updateEcDataAsync(operate.isMsiEcLoaded());
 
     connect(realtimeUpdateTimer, &QTimer::timeout, this, &MainWindow::realtimeUpdate);
     setUpdateInterval(1000);
@@ -186,6 +265,11 @@ MainWindow::MainWindow(QWidget *parent)
 }
 
 MainWindow::~MainWindow() {
+    realtimeUpdateTimer->stop();
+    timerSleepWatcher.stop();
+    keyboardEffectTimer.stop();
+    telemetryThread.quit();
+    telemetryThread.wait();
     if (currentBacklightEffect != 0) {
         operate.setKeyboardBrightness(savedKeyboardBrightness);
     }
@@ -223,15 +307,116 @@ void MainWindow::setUpdateInterval(int msec) const {
 }
 
 void MainWindow::realtimeUpdate() {
-    if (!operate.isMsiEcLoaded()) {
-        operate.updateEcDataAsync();
-    }
+    if (!isActive)
+        return;
+
     operate.updateFanSpeedAsync();
-    updateData();
+    if (!operate.isMsiEcLoaded()) {
+        operate.updateEcDataAsync(false);
+        return;
+    }
+
+    if (!isPollingTelemetry) {
+        isPollingTelemetry = true;
+        QMetaObject::invokeMethod(
+            telemetryWorker,
+            "poll",
+            Qt::QueuedConnection,
+            Q_ARG(bool, currentBacklightEffect == 0 && !ui->keyboardBrightnessSlider->isSliderDown()),
+            Q_ARG(bool, ecSysLoadedCache)
+        );
+    }
+}
+
+void MainWindow::setLabelTextIfChanged(QLabel *label, const QString &text) {
+    if (label && label->text() != text)
+        label->setText(text);
+}
+
+void MainWindow::onEcDataUpdated(bool success) {
+    if (success) {
+        if (!isActive || !operate.isMsiEcLoaded())
+            updateData();
+        if (isVisible())
+            operate.updateFanSpeedAsync();
+    } else if (!isActive) {
+        setTabsEnabled(false);
+        setLabelTextIfChanged(ui->MsiEcStatusLabel, tr("Failed to load both msi-ec/ec_sys"));
+    }
+}
+
+void MainWindow::onFanSpeedUpdated(int speed) {
+    if (!isActive)
+        return;
+    setLabelTextIfChanged(ui->fan1ValueLabel,
+                          speed != 0 ? (intToQString(speed) + " " + tr("rpm")) : tr("OFF"));
+}
+
+void MainWindow::onTelemetryReady(const TelemetrySnapshot &snap) {
+    isPollingTelemetry = false;
+    if (!snap.valid || !isActive)
+        return;
+
+    if (snap.msiEcLoaded || snap.ecSysLoaded) {
+        setLabelTextIfChanged(ui->BatteryChargeValueLabel, intToQString(snap.batteryCharge) + " %");
+        if (snap.batteryThreshold >= 0)
+            cachedBatteryThreshold = snap.batteryThreshold;
+
+        QString chargingStatus;
+        switch (snap.chargingStatus) {
+            case charging_state::battery_charging: chargingStatus = tr("Charging"); break;
+            case charging_state::battery_discharging: chargingStatus = tr("Discharging"); break;
+            case charging_state::battery_not_charging: chargingStatus = tr("Not charging"); break;
+            case charging_state::battery_fully_charged: chargingStatus = tr("Fully charged"); break;
+            default: chargingStatus = tr("Unknown"); break;
+        }
+        setLabelTextIfChanged(ui->chargingStatusValueLabel, chargingStatus);
+        setLabelTextIfChanged(ui->cpuTempValueLabel, intToQString(snap.cpuTemp) + " °C");
+
+        if (snap.gpuTemp.has_value()) {
+            ui->gpuTempValueLabel->setVisible(true);
+            ui->gpuTempLabel->setVisible(true);
+            setLabelTextIfChanged(ui->gpuTempValueLabel,
+                                  snap.gpuTemp.value() != 0 ? (intToQString(snap.gpuTemp.value()) + " °C") : tr("OFF"));
+        } else {
+            ui->gpuTempValueLabel->setVisible(false);
+            ui->gpuTempLabel->setVisible(false);
+        }
+
+        QString fanMode;
+        switch (snap.fanMode) {
+            case fan_mode::auto_fan_mode: fanMode = tr("Auto"); break;
+            case fan_mode::silent_fan_mode: fanMode = tr("Silent"); break;
+            case fan_mode::basic_fan_mode: fanMode = tr("Basic"); break;
+            case fan_mode::advanced_fan_mode: fanMode = tr("Advanced"); break;
+            default: fanMode = tr("Unknown"); break;
+        }
+        setLabelTextIfChanged(ui->fanModeValueLabel, fanMode);
+
+        if (snap.fan2Speed.has_value()) {
+            ui->fan2ValueLabel->setVisible(true);
+            ui->gpuFanLabel->setVisible(true);
+            setLabelTextIfChanged(ui->fan2ValueLabel,
+                                  snap.fan2Speed.value() != 0 ? (intToQString(snap.fan2Speed.value()) + " " + tr("rpm")) : tr("OFF"));
+        } else {
+            ui->fan2ValueLabel->setVisible(false);
+            ui->gpuFanLabel->setVisible(false);
+            ui->fanControlTabWidget->setTabEnabled(1, false);
+        }
+
+        if (snap.keyboardBrightness >= 0 && currentBacklightEffect == 0 && !ui->keyboardBrightnessSlider->isSliderDown())
+            ui->keyboardBrightnessSlider->setSliderPosition(snap.keyboardBrightness);
+
+        if (ui->webCamCheckBox->isChecked() != snap.webCamState)
+            ui->webCamCheckBox->setChecked(snap.webCamState);
+
+        setLabelTextIfChanged(ui->MsiEcStatusLabel,
+                              snap.msiEcLoaded ? tr("Loaded") : tr("Fallback: Only ec_sys is loaded"));
+    }
 }
 
 void MainWindow::updateData() {
-    if (!isUpdateDataError && (operate.isMsiEcLoaded() || operate.isEcSysModuleLoaded())) {
+    if (!isUpdateDataError && (operate.isMsiEcLoaded() || ecSysLoadedCache)) {
         if (!isActive) {
             operate.doProbe();
             setTabsEnabled(true);
@@ -249,13 +434,13 @@ void MainWindow::updateData() {
         updateWebCamState();
 
         if (operate.isMsiEcLoaded()) {
-            ui->MsiEcStatusLabel->setText(tr("Loaded"));
+            setLabelTextIfChanged(ui->MsiEcStatusLabel, tr("Loaded"));
         } else {
-            ui->MsiEcStatusLabel->setText(tr("Fallback: Only ec_sys is loaded"));
+            setLabelTextIfChanged(ui->MsiEcStatusLabel, tr("Fallback: Only ec_sys is loaded"));
         }
     } else {
         setTabsEnabled(false);
-        ui->MsiEcStatusLabel->setText(tr("Failed to load both msi-ec/ec_sys"));
+        setLabelTextIfChanged(ui->MsiEcStatusLabel, tr("Failed to load both msi-ec/ec_sys"));
         isActive = false;
     }
 }
@@ -324,6 +509,7 @@ void MainWindow::updateBatteryCharge() {
 
 void MainWindow::updateBatteryThreshold() {
     int batteryThreshold = operate.getBatteryThreshold();
+    cachedBatteryThreshold = batteryThreshold;
     if (batteryThreshold == 0)
         ui->batteryThresholdValueLabel->setText("100 %");
     else
@@ -640,15 +826,11 @@ QVector<int> MainWindow::getFan2TempValues() const {
 void MainWindow::setFanSpeedSettings() {
     operate.setFan1SpeedSettings(getFan1SpeedValues());
     operate.setFan1TempSettings(getFan1TempValues());
-    if (operate.getGpuTemp().has_value()) {
+    if (operate.hasGpuTempSupport()) {
         operate.setFan2SpeedSettings(getFan2SpeedValues());
         operate.setFan2TempSettings(getFan2TempValues());
     }
-    if (operate.isMsiEcLoaded()) {
-        checkFanSettingsChanged();
-    } else if (operate.updateEcData()) {
-        checkFanSettingsChanged();
-    }
+    checkFanSettingsChanged();
 }
 
 void MainWindow::setFanModeAdvanced(bool enabled) const {
@@ -659,7 +841,7 @@ void MainWindow::setFanModeAdvanced(bool enabled) const {
 }
 
 void MainWindow::checkFanSettingsChanged() const {
-    bool hasGpu = operate.getGpuTemp().has_value();
+    bool hasGpu = operate.hasGpuTempSupport();
     bool fanSettingChanged = (getFan1SpeedValues() != operate.getFan1SpeedSettings() ||
                               getFan1TempValues() != operate.getFan1TempSettings());
     if (hasGpu) {
@@ -672,7 +854,9 @@ void MainWindow::checkFanSettingsChanged() const {
 }
 
 void MainWindow::showEvent(QShowEvent *event) {
+    QMainWindow::showEvent(event);
     startRealtimeUpdate();
+    realtimeUpdate();
     activateWindow();
 }
 
@@ -798,7 +982,7 @@ void MainWindow::on_customBatteryThresholdRadioButton_toggled(bool checked) {
 
 void MainWindow::on_customBatteryThresholdSpinBox_valueChanged(int arg1) {
     ui->customBatteryApplyButton->setEnabled(
-            ui->customBatteryThresholdRadioButton->isChecked() && operate.getBatteryThreshold() != arg1);
+            ui->customBatteryThresholdRadioButton->isChecked() && cachedBatteryThreshold != arg1);
 }
 
 void MainWindow::on_customBatteryApplyButton_clicked() {

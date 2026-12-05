@@ -37,6 +37,10 @@ QByteArray Helper::getData() const {
     return rw.readFromFile();
 }
 
+QByteArray Helper::getEssentialData() const {
+    return rw.readEssentialData();
+}
+
 int Helper::getFanSpeed(const int &address) const {
     return rw.getFanSpeed(address);
 }

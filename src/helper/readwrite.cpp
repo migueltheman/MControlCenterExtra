@@ -35,6 +35,36 @@ QByteArray ReadWrite::readFromFile() const {
     return {};
 }
 
+QByteArray ReadWrite::readEssentialData() const {
+    QByteArray result(256, 0);
+    int fd = ::open(ioFile.toUtf8().constData(), O_RDONLY);
+    if (fd < 0)
+        return {};
+
+    // Read only the EC registers needed when msi-ec is active to avoid 4.7s full-EC dumps
+    struct Range {
+        off_t offset;
+        size_t len;
+    };
+    static constexpr Range ranges[] = {
+        {0x2C, 1},               // keyboard backlight mode
+        {0x6A, 0x90 - 0x6A + 1}, // fan1 & fan2 temp/speed curves
+        {0x98, 1},               // cooler boost
+        {0xBF, 1},               // USB Power Share
+        {0xC9, 5},               // fan1/fan2 speed probes (0xC9..0xCD)
+        {0xD3, 5},               // kbd backlight / fan mode / battery threshold (0xD3..0xD7)
+        {0xE8, 1},               // Fn/Super swap
+        {0xEF, 1},               // battery threshold (0xEF)
+        {0xF3, 2},               // kbd backlight / fan mode (0xF3..0xF4)
+    };
+    for (const auto &r : ranges) {
+        ssize_t n = ::pread(fd, result.data() + r.offset, r.len, r.offset);
+        (void) n;
+    }
+    ::close(fd);
+    return result;
+}
+
 int ReadWrite::getFanSpeed(const int address) const {
     if (address <= 0)
         return 0;

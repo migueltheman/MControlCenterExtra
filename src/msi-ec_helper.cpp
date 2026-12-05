@@ -22,12 +22,22 @@
 
 #include <QDBusReply>
 #include <QFile>
+#include <functional>
 
-static inline QString readSysfs(const QString &path) {
-    if (QFile file(path); file.open(QIODevice::ReadOnly)) {
-        return QString::fromUtf8(file.readAll()).trimmed();
-    }
-    return QString();
+enum class SysfsReadResult {
+    Ok,
+    Missing,
+    PermissionOrIoError
+};
+
+static inline SysfsReadResult readSysfs(const QString &path, QString &out) {
+    if (!QFile::exists(path))
+        return SysfsReadResult::Missing;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return SysfsReadResult::PermissionOrIoError;
+    out = QString::fromUtf8(file.readAll()).trimmed();
+    return SysfsReadResult::Ok;
 }
 
 static inline bool existsSysfs(const QString &path) {
@@ -65,25 +75,32 @@ MsiEcHelper::MsiEcHelper() {
     iface = new QDBusInterface(SERVICE_NAME, "/msi_ec", INTERFACE_NAME_MSI_EC, QDBusConnection::systemBus());
 }
 
+template <typename T, typename Parser>
+static inline T readSysfsOrFallback(const QString &path, T missingDefault, Parser parse, const std::function<T()> &fallback) {
+    QString val;
+    switch (readSysfs(path, val)) {
+        case SysfsReadResult::Ok: return parse(val);
+        case SysfsReadResult::Missing: return missingDefault;
+        case SysfsReadResult::PermissionOrIoError: return fallback();
+    }
+    return missingDefault;
+}
+
 bool MsiEcHelper::isMsiEcModuleLoaded() {
-    if (existsSysfs(msi_ec_fw_version))
-        return true;
-    return getValue<bool>("isMsiEcModuleLoaded", false);
+    return existsSysfs(msi_ec_fw_version);
 }
 
 //////////////// webcam ////////////////
 
 bool MsiEcHelper::hasWebcam() const {
-    if (existsSysfs(msi_ec_webcam))
-        return true;
-    return getValue<bool>("hasWebcam", false);
+    return existsSysfs(msi_ec_webcam);
 }
 
 bool MsiEcHelper::getWebcam() const {
-    QString val = readSysfs(msi_ec_webcam);
-    if (!val.isEmpty())
-        return val == "on";
-    return getValue<bool>("getWebcam", false);
+    return readSysfsOrFallback<bool>(
+        msi_ec_webcam, false,
+        [](const QString &v) { return v == "on"; },
+        [this]() { return getValue<bool>("getWebcam", false); });
 }
 
 void MsiEcHelper::setWebcam(bool enabled) const {
@@ -93,16 +110,14 @@ void MsiEcHelper::setWebcam(bool enabled) const {
 //////////////// webcam_block ////////////////
 
 bool MsiEcHelper::hasWebcamBlock() const {
-    if (existsSysfs(msi_ec_webcam_block))
-        return true;
-    return getValue<bool>("hasWebcamBlock", false);
+    return existsSysfs(msi_ec_webcam_block);
 }
 
 bool MsiEcHelper::getWebcamBlock() const {
-    QString val = readSysfs(msi_ec_webcam_block);
-    if (!val.isEmpty())
-        return val == "on";
-    return getValue<bool>("getWebcamBlock", false);
+    return readSysfsOrFallback<bool>(
+        msi_ec_webcam_block, false,
+        [](const QString &v) { return v == "on"; },
+        [this]() { return getValue<bool>("getWebcamBlock", false); });
 }
 
 void MsiEcHelper::setWebcamBlock(bool enabled) const {
@@ -112,16 +127,14 @@ void MsiEcHelper::setWebcamBlock(bool enabled) const {
 //////////////// fn_win_swap ////////////////
 
 bool MsiEcHelper::hasFnWinSwap() const {
-    if (existsSysfs(msi_ec_fn_key))
-        return true;
-    return getValue<bool>("hasFnWinSwap", false);
+    return existsSysfs(msi_ec_fn_key);
 }
 
 bool MsiEcHelper::getFnWinSwap() const {
-    QString val = readSysfs(msi_ec_fn_key);
-    if (!val.isEmpty())
-        return val == "right";
-    return getValue<bool>("getFnWinSwap", false);
+    return readSysfsOrFallback<bool>(
+        msi_ec_fn_key, false,
+        [](const QString &v) { return v == "left"; },
+        [this]() { return getValue<bool>("getFnWinSwap", false); });
 }
 
 void MsiEcHelper::setFnWinSwap(bool swap) const {
@@ -131,16 +144,14 @@ void MsiEcHelper::setFnWinSwap(bool swap) const {
 //////////////// cooler_boost ////////////////
 
 bool MsiEcHelper::hasCoolerBoost() const {
-    if (existsSysfs(msi_ec_cooler_boost))
-        return true;
-    return getValue<bool>("hasCoolerBoost", false);
+    return existsSysfs(msi_ec_cooler_boost);
 }
 
 bool MsiEcHelper::getCoolerBoost() const {
-    QString val = readSysfs(msi_ec_cooler_boost);
-    if (!val.isEmpty())
-        return val == "on";
-    return getValue<bool>("getCoolerBoost", false);
+    return readSysfsOrFallback<bool>(
+        msi_ec_cooler_boost, false,
+        [](const QString &v) { return v == "on"; },
+        [this]() { return getValue<bool>("getCoolerBoost", false); });
 }
 
 void MsiEcHelper::setCoolerBoost(bool enable) const {
@@ -148,20 +159,23 @@ void MsiEcHelper::setCoolerBoost(bool enable) const {
 }
 
 //////////////// shift_mode ////////////////
+
 bool MsiEcHelper::hasShiftMode() const {
-    if (existsSysfs(msi_ec_shift_mode))
-        return true;
-    return getValue<bool>("hasShiftMode", false);
+    return existsSysfs(msi_ec_shift_mode);
 }
 
 QList<shift_mode> MsiEcHelper::getAvailableShiftModes() const {
-    QString val = readSysfs(msi_ec_available_shift_modes);
-    if (val.isEmpty())
-        val = getValue<QString>("getAvailableShiftModes", "");
-    QList<QString> modesStr = val.split("\n");
+    if (!cachedAvailableShiftModes.isEmpty())
+        return cachedAvailableShiftModes;
+
+    QString val = readSysfsOrFallback<QString>(
+        msi_ec_available_shift_modes, "",
+        [](const QString &v) { return v; },
+        [this]() { return getValue<QString>("getAvailableShiftModes", ""); });
+
     QList<shift_mode> shiftModes;
-    for (QString mode : modesStr) {
-        if(mode == "eco")
+    for (const QString &mode : val.split("\n", Qt::SkipEmptyParts)) {
+        if (mode == "eco")
             shiftModes.append(shift_mode::eco_mode);
         else if (mode == "comfort")
             shiftModes.append(shift_mode::comfort_mode);
@@ -170,59 +184,49 @@ QList<shift_mode> MsiEcHelper::getAvailableShiftModes() const {
         else if (mode == "turbo")
             shiftModes.append(shift_mode::turbo_mode);
     }
+    cachedAvailableShiftModes = shiftModes;
     return shiftModes;
 }
 
 shift_mode MsiEcHelper::getShiftMode() const {
-    QString mode = readSysfs(msi_ec_shift_mode);
-    if (mode.isEmpty())
-        mode = getValue<QString>("getShiftMode", "");
-    if(mode == "eco")
+    QString mode = readSysfsOrFallback<QString>(
+        msi_ec_shift_mode, "",
+        [](const QString &v) { return v; },
+        [this]() { return getValue<QString>("getShiftMode", ""); });
+    if (mode == "eco")
         return shift_mode::eco_mode;
-    else if (mode == "comfort")
+    if (mode == "comfort")
         return shift_mode::comfort_mode;
-    else if (mode == "sport")
+    if (mode == "sport")
         return shift_mode::sport_mode;
-    else if (mode == "turbo")
+    if (mode == "turbo")
         return shift_mode::turbo_mode;
-    else
-        return shift_mode::unknown_mode;
+    return shift_mode::unknown_mode;
 }
 
 void MsiEcHelper::setShiftMode(shift_mode mode) const {
     QString modeStr;
-    switch(mode) {
-        case shift_mode::eco_mode:
-            modeStr = "eco";
-            break;
-        case shift_mode::comfort_mode:
-            modeStr = "comfort";
-            break;
-        case shift_mode::sport_mode:
-            modeStr = "sport";
-            break;
-        case shift_mode::turbo_mode:
-            modeStr = "turbo";
-            break;
-        case shift_mode::unknown_mode:
-            return;
-        }
+    switch (mode) {
+        case shift_mode::eco_mode: modeStr = "eco"; break;
+        case shift_mode::comfort_mode: modeStr = "comfort"; break;
+        case shift_mode::sport_mode: modeStr = "sport"; break;
+        case shift_mode::turbo_mode: modeStr = "turbo"; break;
+        case shift_mode::unknown_mode: return;
+    }
     setValue<QString>("setShiftMode", modeStr);
 }
 
 //////////////// super_battery ////////////////
 
 bool MsiEcHelper::hasSuperBattery() const {
-    if (existsSysfs(msi_ec_super_battery))
-        return true;
-    return getValue<bool>("hasSuperBattery", false);
+    return existsSysfs(msi_ec_super_battery);
 }
 
 bool MsiEcHelper::getSuperBattery() const {
-    QString val = readSysfs(msi_ec_super_battery);
-    if (!val.isEmpty())
-        return val == "on";
-    return getValue<bool>("getSuperBattery", false);
+    return readSysfsOrFallback<bool>(
+        msi_ec_super_battery, false,
+        [](const QString &v) { return v == "on"; },
+        [this]() { return getValue<bool>("getSuperBattery", false); });
 }
 
 void MsiEcHelper::setSuperBattery(bool enable) const {
@@ -232,19 +236,21 @@ void MsiEcHelper::setSuperBattery(bool enable) const {
 //////////////// fan_mode ////////////////
 
 bool MsiEcHelper::hasFanMode() const {
-    if (existsSysfs(msi_ec_fan_mode))
-        return true;
-    return getValue<bool>("hasFanMode", false);
+    return existsSysfs(msi_ec_fan_mode);
 }
 
 QList<fan_mode> MsiEcHelper::getAvailableFanModes() const {
-    QString val = readSysfs(msi_ec_available_fan_modes);
-    if (val.isEmpty())
-        val = getValue<QString>("getAvailableFanModes", "");
-    QList<QString> modesStr = val.split("\n");
+    if (!cachedAvailableFanModes.isEmpty())
+        return cachedAvailableFanModes;
+
+    QString val = readSysfsOrFallback<QString>(
+        msi_ec_available_fan_modes, "",
+        [](const QString &v) { return v; },
+        [this]() { return getValue<QString>("getAvailableFanModes", ""); });
+
     QList<fan_mode> fanModes;
-    for (QString mode : modesStr) {
-        if(mode == "auto")
+    for (const QString &mode : val.split("\n", Qt::SkipEmptyParts)) {
+        if (mode == "auto")
             fanModes.append(fan_mode::auto_fan_mode);
         else if (mode == "silent")
             fanModes.append(fan_mode::silent_fan_mode);
@@ -253,42 +259,34 @@ QList<fan_mode> MsiEcHelper::getAvailableFanModes() const {
         else if (mode == "advanced")
             fanModes.append(fan_mode::advanced_fan_mode);
     }
+    cachedAvailableFanModes = fanModes;
     return fanModes;
 }
 
 fan_mode MsiEcHelper::getFanMode() const {
-    QString mode = readSysfs(msi_ec_fan_mode);
-    if (mode.isEmpty())
-        mode = getValue<QString>("getFanMode", "");
+    QString mode = readSysfsOrFallback<QString>(
+        msi_ec_fan_mode, "",
+        [](const QString &v) { return v; },
+        [this]() { return getValue<QString>("getFanMode", ""); });
     if (mode == "auto")
         return fan_mode::auto_fan_mode;
-    else if (mode == "silent")
+    if (mode == "silent")
         return fan_mode::silent_fan_mode;
-    else if (mode == "basic")
+    if (mode == "basic")
         return fan_mode::basic_fan_mode;
-    else if (mode == "advanced")
+    if (mode == "advanced")
         return fan_mode::advanced_fan_mode;
-    else
-        return fan_mode::unknown_fan_mode;
+    return fan_mode::unknown_fan_mode;
 }
 
 void MsiEcHelper::setFanMode(fan_mode mode) const {
     QString modeStr;
     switch (mode) {
-        case fan_mode::auto_fan_mode:
-            modeStr = "auto";
-            break;
-        case fan_mode::silent_fan_mode:
-            modeStr = "silent";
-            break;
-        case fan_mode::basic_fan_mode:
-            modeStr = "basic";
-            break;
-        case fan_mode::advanced_fan_mode:
-            modeStr = "advanced";
-            break;
-        default:
-            return;
+        case fan_mode::auto_fan_mode: modeStr = "auto"; break;
+        case fan_mode::silent_fan_mode: modeStr = "silent"; break;
+        case fan_mode::basic_fan_mode: modeStr = "basic"; break;
+        case fan_mode::advanced_fan_mode: modeStr = "advanced"; break;
+        default: return;
     }
     setValue<QString>("setFanMode", modeStr);
 }
@@ -296,63 +294,62 @@ void MsiEcHelper::setFanMode(fan_mode mode) const {
 //////////////// fw_version ////////////////
 
 QString MsiEcHelper::getFWVersion() const {
-    QString val = readSysfs(msi_ec_fw_version);
-    if (!val.isEmpty())
-        return val;
-    return getValue<QString>("getFWVersion", "");
+    if (!cachedFWVersion.isEmpty())
+        return cachedFWVersion;
+
+    cachedFWVersion = readSysfsOrFallback<QString>(
+        msi_ec_fw_version, "",
+        [](const QString &v) { return v; },
+        [this]() { return getValue<QString>("getFWVersion", ""); });
+    return cachedFWVersion;
 }
 
 //////////////// fw_release_date ////////////////
 
 QString MsiEcHelper::getFWReleaseDate() const {
-    QString val = readSysfs(msi_ec_fw_release_date);
-    if (!val.isEmpty())
-        return val;
-    return getValue<QString>("getFWReleaseDate", "");
+    if (!cachedFWReleaseDate.isEmpty())
+        return cachedFWReleaseDate;
+
+    cachedFWReleaseDate = readSysfsOrFallback<QString>(
+        msi_ec_fw_release_date, "",
+        [](const QString &v) { return v; },
+        [this]() { return getValue<QString>("getFWReleaseDate", ""); });
+    return cachedFWReleaseDate;
 }
 
 //////////////// CPU ////////////////
 
-// cpu/realtime_temperature 0-100 (celsius scale)
 bool MsiEcHelper::hasCPURealtimeTemperature() const {
-    if (existsSysfs(msi_ec_cpu_realtime_temperature))
-        return true;
-    return getValue<bool>("hasCPURealtimeTemperature", false);
+    return existsSysfs(msi_ec_cpu_realtime_temperature);
 }
 
 int MsiEcHelper::getCPURealtimeTemperature() const {
-    QString val = readSysfs(msi_ec_cpu_realtime_temperature);
-    if (!val.isEmpty())
-        return val.toInt();
-    return getValue<int>("getCPURealtimeTemperature", -1);
+    return readSysfsOrFallback<int>(
+        msi_ec_cpu_realtime_temperature, -1,
+        [](const QString &v) { return v.toInt(); },
+        [this]() { return getValue<int>("getCPURealtimeTemperature", -1); });
 }
 
-// cpu/realtime_fan_speed 0-100 (percent)
 bool MsiEcHelper::hasCPURealtimeFanSpeed() const {
-    if (existsSysfs(msi_ec_cpu_realtime_fan_speed))
-        return true;
-    return getValue<bool>("hasCPURealtimeFanSpeed", false);
+    return existsSysfs(msi_ec_cpu_realtime_fan_speed);
 }
 
 int MsiEcHelper::getCPURealtimeFanSpeed() const {
-    QString val = readSysfs(msi_ec_cpu_realtime_fan_speed);
-    if (!val.isEmpty())
-        return val.toInt();
-    return getValue<int>("getCPURealtimeFanSpeed", -1);
+    return readSysfsOrFallback<int>(
+        msi_ec_cpu_realtime_fan_speed, -1,
+        [](const QString &v) { return v.toInt(); },
+        [this]() { return getValue<int>("getCPURealtimeFanSpeed", -1); });
 }
 
-// cpu/basic_fan_speed 0-100 (percent)
 bool MsiEcHelper::hasCPUBasicFanSpeed() const {
-    if (existsSysfs(msi_ec_cpu_basic_fan_speed))
-        return true;
-    return getValue<bool>("hasCPUBasicFanSpeed", false);
+    return existsSysfs(msi_ec_cpu_basic_fan_speed);
 }
 
 int MsiEcHelper::getCPUBasicFanSpeed() const {
-    QString val = readSysfs(msi_ec_cpu_basic_fan_speed);
-    if (!val.isEmpty())
-        return val.toInt();
-    return getValue<int>("getCPUBasicFanSpeed", -1);
+    return readSysfsOrFallback<int>(
+        msi_ec_cpu_basic_fan_speed, -1,
+        [](const QString &v) { return v.toInt(); },
+        [this]() { return getValue<int>("getCPUBasicFanSpeed", -1); });
 }
 
 void MsiEcHelper::setCPUBasicFanSpeed(int value) const {
@@ -361,114 +358,93 @@ void MsiEcHelper::setCPUBasicFanSpeed(int value) const {
 
 //////////////// GPU ////////////////
 
-// gpu/realtime_temperature 0-100 (celsius scale)
 bool MsiEcHelper::hasGPURealtimeTemperature() const {
-    if (existsSysfs(msi_ec_gpu_realtime_temperature))
-        return true;
-    return getValue<bool>("hasGPURealtimeTemperature", false);
+    return existsSysfs(msi_ec_gpu_realtime_temperature);
 }
 
 std::optional<int> MsiEcHelper::getGPURealtimeTemperature() const {
-    QString val = readSysfs(msi_ec_gpu_realtime_temperature);
-    if (!val.isEmpty())
-        return val.toInt();
-    return getOptionalValue<int>("getGPURealtimeTemperature");
+    return readSysfsOrFallback<std::optional<int>>(
+        msi_ec_gpu_realtime_temperature, std::nullopt,
+        [](const QString &v) { return std::optional<int>(v.toInt()); },
+        [this]() { return getOptionalValue<int>("getGPURealtimeTemperature"); });
 }
 
-// gpu/realtime_fan_speed 0-100 (percent)
 bool MsiEcHelper::hasGPURealtimeFanSpeed() const {
-    if (existsSysfs(msi_ec_gpu_realtime_fan_speed))
-        return true;
-    return getValue<bool>("hasGPURealtimeFanSpeed", false);
+    return existsSysfs(msi_ec_gpu_realtime_fan_speed);
 }
 
 std::optional<int> MsiEcHelper::getGPURealtimeFanSpeed() const {
-    QString val = readSysfs(msi_ec_gpu_realtime_fan_speed);
-    if (!val.isEmpty())
-        return val.toInt();
-    return getOptionalValue<int>("getGPURealtimeFanSpeed");
+    return readSysfsOrFallback<std::optional<int>>(
+        msi_ec_gpu_realtime_fan_speed, std::nullopt,
+        [](const QString &v) { return std::optional<int>(v.toInt()); },
+        [this]() { return getOptionalValue<int>("getGPURealtimeFanSpeed"); });
 }
 
 //////////////// Charge control ////////////////
 
-// BAT1/charge_control_start_threshold 0-100 (percent)
 bool MsiEcHelper::hasBatteryStartThreshold() const {
-    if (existsSysfs(msi_ec_bat1_start_threshold))
-        return true;
-    return getValue<bool>("hasBatteryStartThreshold", false);
+    return existsSysfs(msi_ec_bat1_start_threshold);
 }
 
 int MsiEcHelper::getBatteryStartThreshold() const {
-    QString val = readSysfs(msi_ec_bat1_start_threshold);
-    if (!val.isEmpty())
-        return val.toInt();
-    return getValue<int>("getBatteryStartThreshold", -1);
+    return readSysfsOrFallback<int>(
+        msi_ec_bat1_start_threshold, -1,
+        [](const QString &v) { return v.toInt(); },
+        [this]() { return getValue<int>("getBatteryStartThreshold", -1); });
 }
 
 void MsiEcHelper::setBatteryStartThreshold(int value) const {
     setValue<int>("setBatteryStartThreshold", value);
 }
 
-// BAT1/charge_control_end_threshold 0-100 (percent)
 bool MsiEcHelper::hasBatteryEndThreshold() const {
-    if (existsSysfs(msi_ec_bat1_end_threshold))
-        return true;
-    return getValue<bool>("hasBatteryEndThreshold", false);
+    return existsSysfs(msi_ec_bat1_end_threshold);
 }
 
 int MsiEcHelper::getBatteryEndThreshold() const {
-    QString val = readSysfs(msi_ec_bat1_end_threshold);
-    if (!val.isEmpty())
-        return val.toInt();
-    return getValue<int>("getBatteryEndThreshold", -1);
+    return readSysfsOrFallback<int>(
+        msi_ec_bat1_end_threshold, -1,
+        [](const QString &v) { return v.toInt(); },
+        [this]() { return getValue<int>("getBatteryEndThreshold", -1); });
 }
 
 void MsiEcHelper::setBatteryEndThreshold(int value) const {
     setValue<int>("setBatteryEndThreshold", value);
 }
 
-// BAT1/capacity 0-100 (percent)
 bool MsiEcHelper::hasBatteryCapacity() const {
-    if (existsSysfs(msi_ec_bat1_capacity))
-        return true;
-    return getValue<bool>("hasBatteryCapacity", false);
+    return existsSysfs(msi_ec_bat1_capacity);
 }
 
 int MsiEcHelper::getBatteryCapacity() const {
-    QString val = readSysfs(msi_ec_bat1_capacity);
-    if (!val.isEmpty())
-        return val.toInt();
-    return getValue<int>("getBatteryCapacity", -1);
+    return readSysfsOrFallback<int>(
+        msi_ec_bat1_capacity, -1,
+        [](const QString &v) { return v.toInt(); },
+        [this]() { return getValue<int>("getBatteryCapacity", -1); });
 }
 
-// BAT1/status
 bool MsiEcHelper::hasBatteryStatus() const {
-    if (existsSysfs(msi_ec_bat1_status))
-        return true;
-    return getValue<bool>("hasBatteryStatus", false);
+    return existsSysfs(msi_ec_bat1_status);
 }
 
 QString MsiEcHelper::getBatteryStatus() const {
-    QString val = readSysfs(msi_ec_bat1_status);
-    if (!val.isEmpty())
-        return val;
-    return getValue<QString>("getBatteryStatus", "");
+    return readSysfsOrFallback<QString>(
+        msi_ec_bat1_status, "",
+        [](const QString &v) { return v; },
+        [this]() { return getValue<QString>("getBatteryStatus", ""); });
 }
 
 //////////////// Keyboard Backlight ////////////////
 
-// kbd_backlight/brightness 0-3
 bool MsiEcHelper::hasKeyboardBacklightBrightness() const {
-    if (existsSysfs(msi_ec_kbd_backlight_brightness))
-        return true;
-    return getValue<bool>("hasKeyboardBacklightBrightness", false);
+    return existsSysfs(msi_ec_kbd_backlight_brightness);
 }
 
 int MsiEcHelper::getKeyboardBacklightBrightness() const {
-    QString val = readSysfs(msi_ec_kbd_backlight_brightness);
-    if (!val.isEmpty())
-        return val.toInt();
-    return getValue<int>("getKeyboardBacklightBrightness", -1);
+    return readSysfsOrFallback<int>(
+        msi_ec_kbd_backlight_brightness, -1,
+        [](const QString &v) { return v.toInt(); },
+        [this]() { return getValue<int>("getKeyboardBacklightBrightness", -1); });
 }
 
 void MsiEcHelper::setKeyboardBacklightBrightness(int value) const {

@@ -61,11 +61,12 @@ bool Helper::updateData() {
     return false;
 }
 
-void Helper::updateDataAsync() {
+void Helper::updateDataAsync(bool essentialOnly) {
     if (isUpdatingData)
         return;
     isUpdatingData = true;
-    QDBusPendingCall async = iface->asyncCall("getData");
+    lastAsyncWasEssential = essentialOnly;
+    QDBusPendingCall async = iface->asyncCall(essentialOnly ? "getEssentialData" : "getData");
     QDBusPendingCallWatcher const *watcher = new QDBusPendingCallWatcher(async, this);
 
     QObject::connect(watcher, SIGNAL(finished(QDBusPendingCallWatcher*)),this, SLOT(callFinishedSlot(QDBusPendingCallWatcher*)));
@@ -74,14 +75,23 @@ void Helper::updateDataAsync() {
 void Helper::callFinishedSlot(QDBusPendingCallWatcher *call) {
     isUpdatingData = false;
     QDBusPendingReply<QByteArray> reply = *call;
-    if (reply.isError()) {
-        printError(reply.error());
+    if (reply.isError() && lastAsyncWasEssential && reply.error().type() == QDBusError::UnknownMethod) {
+        call->deleteLater();
+        updateDataAsync(false);
+        return;
+    }
+    bool ok = false;
+    if (reply.isError() || reply.value().size() != EC_SPACE_SIZE) {
+        if (reply.isError())
+            printError(reply.error());
         MainWindow::setUpdateDataError(true);
     } else {
         ecData = reply.value();
         MainWindow::setUpdateDataError(false);
+        ok = true;
     }
     call->deleteLater();
+    emit ecDataUpdated(ok);
 }
 
 int Helper::getFanSpeed(int address) const {
@@ -102,6 +112,7 @@ void Helper::updateFanSpeedAsync(int address) {
         QDBusPendingReply<int> reply = *call;
         if (!reply.isError()) {
             cachedFanSpeed = reply.value();
+            emit fanSpeedUpdated(cachedFanSpeed);
         }
         call->deleteLater();
     });
@@ -124,7 +135,9 @@ QByteArray Helper::getValues(int startAddress, int size) const {
 void Helper::putValue(int address, int value) {
     if (getValue(address) == value)
         return;
-    iface->call("putValue", address, value);
+    if (!ecData.isEmpty() && address >= 0 && address < ecData.size())
+        ecData[address] = static_cast<char>(static_cast<BYTE>(value));
+    iface->call(QDBus::NoBlock, "putValue", address, value);
     printError(iface->lastError());
 }
 

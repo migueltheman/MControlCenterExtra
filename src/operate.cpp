@@ -75,6 +75,10 @@ const QString settingsGroup = "Settings/";
 
 Operate::Operate() = default;
 
+const Helper *Operate::getHelper() const {
+    return &helper;
+}
+
 void Operate::closeHelperApp() const {
     helper.quit();
 }
@@ -95,8 +99,8 @@ bool Operate::updateEcData() const {
     return helper.updateData();
 }
 
-void Operate::updateEcDataAsync() const {
-    helper.updateDataAsync();
+void Operate::updateEcDataAsync(bool essentialOnly) const {
+    helper.updateDataAsync(essentialOnly);
 }
 
 void Operate::updateFanSpeedAsync() const {
@@ -522,6 +526,12 @@ bool Operate::isWebCamOffSupport() const {
     if (msiEcHelper.hasWebcamBlock())
         return true;
     return false;
+}
+
+bool Operate::hasGpuTempSupport() const {
+    if (msiEcHelper.isMsiEcModuleLoaded())
+        return msiEcHelper.hasGPURealtimeTemperature();
+    return true;
 }
 
 void Operate::loadSettings() const {

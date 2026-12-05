@@ -55,15 +55,18 @@ enum class fan_mode {
     unknown_fan_mode
 };
 
+class Helper;
+
 class Operate {
 public:
     Operate();
+    [[nodiscard]] const Helper *getHelper() const;
     void closeHelperApp() const;
     [[nodiscard]] bool isEcSysModuleLoaded() const;
     [[nodiscard]] bool isMsiEcLoaded() const;
     [[nodiscard]] bool loadEcSysModule() const;
     [[nodiscard]] bool updateEcData() const;
-    void updateEcDataAsync() const;
+    void updateEcDataAsync(bool essentialOnly = false) const;
     void updateFanSpeedAsync() const;
     bool doProbe() const;
     [[nodiscard]] std::string getEcVersion() const;
@@ -112,6 +115,7 @@ public:
     [[nodiscard]] bool isKeyboardBacklightSupport() const;
     [[nodiscard]] bool isUsbPowerShareSupport() const;
     [[nodiscard]] bool isWebCamOffSupport() const;
+    [[nodiscard]] bool hasGpuTempSupport() const;
 
     void loadSettings() const;
     void handleWakeEvent() const;

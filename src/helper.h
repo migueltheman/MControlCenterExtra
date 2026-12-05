@@ -32,7 +32,7 @@ public:
     bool isEcSysModuleLoaded();
     bool loadEcSysModule();
     bool updateData();
-    void updateDataAsync();
+    void updateDataAsync(bool essentialOnly = false);
     int getFanSpeed(int address) const;
     void updateFanSpeedAsync(int address);
     int getCachedFanSpeed() const { return cachedFanSpeed; }
@@ -43,8 +43,12 @@ public:
     void attachMuteLed();
     void quit();
     QDBusInterface *iface;
+signals:
+    void ecDataUpdated(bool success);
+    void fanSpeedUpdated(int speed);
 private:
     bool isUpdatingData = false;
+    bool lastAsyncWasEssential = false;
     bool isUpdatingFanSpeed = false;
     int cachedFanSpeed = 0;
     void printError(QDBusError const & error) const;

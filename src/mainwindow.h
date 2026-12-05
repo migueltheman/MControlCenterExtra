@@ -19,12 +19,38 @@
 #ifndef MAINWINDOW_H
 #define MAINWINDOW_H
 
+#include "operate.h"
 #include "powermonitor.h"
 #include <QMainWindow>
 #include <QCloseEvent>
 #include <QSystemTrayIcon>
+#include <QThread>
 #include <QtWidgets>
 #include <QDBusPendingCallWatcher>
+
+struct TelemetrySnapshot {
+    bool valid = false;
+    bool msiEcLoaded = false;
+    bool ecSysLoaded = false;
+    int batteryCharge = -1;
+    int batteryThreshold = -1;
+    charging_state chargingStatus = charging_state::battery_unknown;
+    int cpuTemp = -1;
+    std::optional<int> gpuTemp;
+    fan_mode fanMode = fan_mode::unknown_fan_mode;
+    std::optional<int> fan2Speed;
+    int keyboardBrightness = -1;
+    bool webCamState = false;
+};
+Q_DECLARE_METATYPE(TelemetrySnapshot)
+
+class TelemetryWorker : public QObject {
+    Q_OBJECT
+public slots:
+    void poll(bool pollKeyboardBrightness, bool hasEcSys);
+signals:
+    void snapshotReady(const TelemetrySnapshot &snapshot);
+};
 
 QT_BEGIN_NAMESPACE
 namespace Ui { class MainWindow; }
@@ -94,6 +120,16 @@ private:
     QTimer timerSleepWatcher;
     qint64 timeLastWatcherInterval = 0;
     void timerSleepTimeout();
+
+    QThread telemetryThread;
+    TelemetryWorker *telemetryWorker = nullptr;
+    bool isPollingTelemetry = false;
+    bool ecSysLoadedCache = false;
+    int cachedBatteryThreshold = -1;
+    void onEcDataUpdated(bool success);
+    void onFanSpeedUpdated(int speed);
+    void onTelemetryReady(const TelemetrySnapshot &snapshot);
+    static void setLabelTextIfChanged(QLabel *label, const QString &text);
 
     QTimer keyboardEffectTimer;
     int keyboardEffectStep = 0;
