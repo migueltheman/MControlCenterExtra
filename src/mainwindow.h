@@ -30,6 +30,7 @@
 
 struct TelemetrySnapshot {
     bool valid = false;
+    quint64 generation = 0;
     bool msiEcLoaded = false;
     bool ecSysLoaded = false;
     int batteryCharge = -1;
@@ -41,13 +42,14 @@ struct TelemetrySnapshot {
     std::optional<int> fan2Speed;
     int keyboardBrightness = -1;
     bool webCamState = false;
+    bool coolerBoostState = false;
 };
 Q_DECLARE_METATYPE(TelemetrySnapshot)
 
 class TelemetryWorker : public QObject {
     Q_OBJECT
 public slots:
-    void poll(bool pollKeyboardBrightness, bool hasEcSys);
+    void poll(quint64 generation, bool pollKeyboardBrightness, bool hasEcSys);
 signals:
     void snapshotReady(const TelemetrySnapshot &snapshot);
 };
@@ -77,6 +79,7 @@ private:
     void loadConfigs();
 
     [[nodiscard]] QString intToQString(int value) const;
+    void applyBatteryThresholdToUi(int batteryThreshold);
     void updateBatteryCharge();
     void updateBatteryThreshold();
     void updateChargingStatus();
@@ -89,7 +92,9 @@ private:
     void updateUsbPowerShareState();
     void updateWebCamState() const;
     void updateFnSuperSwapState();
+    void applyCoolerBoostToUi(bool enabled) const;
     void updateCoolerBoostState() const;
+    void applyUserModeToUi(user_mode mode);
     void updateUserMode();
     void updateFanMode();
     void updateFanSpeedSettings();
@@ -124,6 +129,8 @@ private:
     QThread telemetryThread;
     TelemetryWorker *telemetryWorker = nullptr;
     bool isPollingTelemetry = false;
+    mutable quint64 telemetryGeneration = 0;
+    mutable qint64 toggleSyncIgnoreUntilMs = 0;
     bool ecSysLoadedCache = false;
     int cachedBatteryThreshold = -1;
     void onEcDataUpdated(bool success);

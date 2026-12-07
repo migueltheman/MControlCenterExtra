@@ -31,8 +31,9 @@ static inline QString readSysfsDirect(const QString &path) {
     return QString();
 }
 
-void TelemetryWorker::poll(bool pollKeyboardBrightness, bool hasEcSys) {
+void TelemetryWorker::poll(quint64 generation, bool pollKeyboardBrightness, bool hasEcSys) {
     TelemetrySnapshot snap;
+    snap.generation = generation;
     snap.ecSysLoaded = hasEcSys;
     snap.msiEcLoaded = QFile::exists("/sys/devices/platform/msi-ec/fw_version");
 
@@ -83,6 +84,9 @@ void TelemetryWorker::poll(bool pollKeyboardBrightness, bool hasEcSys) {
 
         if (QFile::exists("/sys/devices/platform/msi-ec/webcam"))
             snap.webCamState = (readSysfsDirect("/sys/devices/platform/msi-ec/webcam") == "on");
+
+        if (QFile::exists("/sys/devices/platform/msi-ec/cooler_boost"))
+            snap.coolerBoostState = (readSysfsDirect("/sys/devices/platform/msi-ec/cooler_boost") == "on");
     }
 
     snap.valid = true;
@@ -322,6 +326,7 @@ void MainWindow::realtimeUpdate() {
             telemetryWorker,
             "poll",
             Qt::QueuedConnection,
+            Q_ARG(quint64, telemetryGeneration),
             Q_ARG(bool, currentBacklightEffect == 0 && !ui->keyboardBrightnessSlider->isSliderDown()),
             Q_ARG(bool, ecSysLoadedCache)
         );
@@ -354,13 +359,11 @@ void MainWindow::onFanSpeedUpdated(int speed) {
 
 void MainWindow::onTelemetryReady(const TelemetrySnapshot &snap) {
     isPollingTelemetry = false;
-    if (!snap.valid || !isActive)
+    if (!snap.valid || !isActive || snap.generation != telemetryGeneration)
         return;
 
     if (snap.msiEcLoaded || snap.ecSysLoaded) {
         setLabelTextIfChanged(ui->BatteryChargeValueLabel, intToQString(snap.batteryCharge) + " %");
-        if (snap.batteryThreshold >= 0)
-            cachedBatteryThreshold = snap.batteryThreshold;
 
         QString chargingStatus;
         switch (snap.chargingStatus) {
@@ -407,8 +410,16 @@ void MainWindow::onTelemetryReady(const TelemetrySnapshot &snap) {
         if (snap.keyboardBrightness >= 0 && currentBacklightEffect == 0 && !ui->keyboardBrightnessSlider->isSliderDown())
             ui->keyboardBrightnessSlider->setSliderPosition(snap.keyboardBrightness);
 
-        if (ui->webCamCheckBox->isChecked() != snap.webCamState)
-            ui->webCamCheckBox->setChecked(snap.webCamState);
+        if (QDateTime::currentMSecsSinceEpoch() >= toggleSyncIgnoreUntilMs) {
+            if (snap.batteryThreshold >= 0)
+                cachedBatteryThreshold = snap.batteryThreshold;
+            if (ui->webCamCheckBox->isChecked() != snap.webCamState) {
+                QSignalBlocker blocker(ui->webCamCheckBox);
+                ui->webCamCheckBox->setChecked(snap.webCamState);
+            }
+            if (QFile::exists("/sys/devices/platform/msi-ec/cooler_boost"))
+                applyCoolerBoostToUi(snap.coolerBoostState);
+        }
 
         setLabelTextIfChanged(ui->MsiEcStatusLabel,
                               snap.msiEcLoaded ? tr("Loaded") : tr("Fallback: Only ec_sys is loaded"));
@@ -507,34 +518,49 @@ void MainWindow::updateBatteryCharge() {
     ui->BatteryChargeValueLabel->setText(intToQString(operate.getBatteryCharge()) + " %");
 }
 
-void MainWindow::updateBatteryThreshold() {
-    int batteryThreshold = operate.getBatteryThreshold();
+void MainWindow::applyBatteryThresholdToUi(int batteryThreshold) {
     cachedBatteryThreshold = batteryThreshold;
     if (batteryThreshold == 0)
         ui->batteryThresholdValueLabel->setText("100 %");
     else
         ui->batteryThresholdValueLabel->setText(QString::number(batteryThreshold) + " %");
 
+    QSignalBlocker b1(ui->bestMobilityRadioButton);
+    QSignalBlocker b2(ui->bestBatteryRadioButton);
+    QSignalBlocker b3(ui->balancedBatteryRadioButton);
+    QSignalBlocker b4(ui->customBatteryThresholdRadioButton);
+    QSignalBlocker b5(ui->customBatteryThresholdSpinBox);
+
     switch (batteryThreshold) {
         case 0:
         case 100:
-            ui->bestMobilityRadioButton->click();
+            ui->bestMobilityRadioButton->setChecked(true);
             batteryThreshold = 100;
             break;
         case 60:
-            ui->bestBatteryRadioButton->click();
+            ui->bestBatteryRadioButton->setChecked(true);
             break;
         case 80:
-            ui->balancedBatteryRadioButton->click();
+            ui->balancedBatteryRadioButton->setChecked(true);
             break;
         default:
-            ui->customBatteryThresholdRadioButton->click();
+            ui->customBatteryThresholdRadioButton->setChecked(true);
+            ui->customBatteryThresholdSpinBox->setEnabled(true);
             ui->customBatteryApplyButton->setEnabled(
                     batteryThreshold != ui->customBatteryThresholdSpinBox->value());
             break;
     }
 
+    if (batteryThreshold == 100 || batteryThreshold == 60 || batteryThreshold == 80) {
+        ui->customBatteryThresholdSpinBox->setEnabled(false);
+        ui->customBatteryApplyButton->setEnabled(false);
+    }
+
     ui->customBatteryThresholdSpinBox->setValue(batteryThreshold);
+}
+
+void MainWindow::updateBatteryThreshold() {
+    applyBatteryThresholdToUi(operate.getBatteryThreshold());
 }
 
 void MainWindow::updateChargingStatus() {
@@ -617,20 +643,41 @@ void MainWindow::updateUsbPowerShareState() {
 }
 
 void MainWindow::updateWebCamState() const {
+    QSignalBlocker blocker(ui->webCamCheckBox);
     ui->webCamCheckBox->setChecked(operate.getWebCamState());
 }
 
 void MainWindow::updateFnSuperSwapState() {
+    QSignalBlocker blocker(ui->fnSuperSwapCheckBox);
     ui->fnSuperSwapCheckBox->setChecked(operate.getFnSuperSwapState());
 }
 
-void MainWindow::updateCoolerBoostState() const {
-    ui->coolerBoostCheckBox->setChecked(operate.getCoolerBoostState());
-    coolerBoostAction->setChecked(operate.getCoolerBoostState());
+void MainWindow::applyCoolerBoostToUi(bool enabled) const {
+    if (ui->coolerBoostCheckBox->isChecked() != enabled) {
+        QSignalBlocker blocker(ui->coolerBoostCheckBox);
+        ui->coolerBoostCheckBox->setChecked(enabled);
+    }
+    if (coolerBoostAction && coolerBoostAction->isChecked() != enabled) {
+        QSignalBlocker blocker(coolerBoostAction);
+        coolerBoostAction->setChecked(enabled);
+    }
 }
 
-void MainWindow::updateUserMode() {
-    switch (operate.getUserMode()) {
+void MainWindow::updateCoolerBoostState() const {
+    applyCoolerBoostToUi(operate.getCoolerBoostState());
+}
+
+void MainWindow::applyUserModeToUi(user_mode mode) {
+    QSignalBlocker b1(ui->balancedModeRadioButton);
+    QSignalBlocker b2(ui->highPerformanceModeRadioButton);
+    QSignalBlocker b3(ui->silentModeRadioButton);
+    QSignalBlocker b4(ui->superBatteryModeRadioButton);
+    QSignalBlocker a1(balancedMode);
+    QSignalBlocker a2(highPerformanceMode);
+    QSignalBlocker a3(silentMode);
+    QSignalBlocker a4(superBatteryMode);
+
+    switch (mode) {
         case user_mode::balanced_mode:
             ui->balancedModeRadioButton->setChecked(true);
             balancedMode->setChecked(true);
@@ -662,6 +709,10 @@ void MainWindow::updateUserMode() {
             }
             break;
     }
+}
+
+void MainWindow::updateUserMode() {
+    applyUserModeToUi(operate.getUserMode());
 }
 
 void MainWindow::updateFanMode() {
@@ -730,43 +781,55 @@ void MainWindow::updateFanSpeedSettings() {
 }
 
 void MainWindow::setBestMobility() {
+    ++telemetryGeneration;
+    toggleSyncIgnoreUntilMs = QDateTime::currentMSecsSinceEpoch() + 500;
     operate.setBatteryThreshold(100);
-    updateBatteryThreshold();
+    applyBatteryThresholdToUi(100);
 }
 
 void MainWindow::setBalancedBattery() {
+    ++telemetryGeneration;
+    toggleSyncIgnoreUntilMs = QDateTime::currentMSecsSinceEpoch() + 500;
     operate.setBatteryThreshold(80);
-    updateBatteryThreshold();
+    applyBatteryThresholdToUi(80);
 }
 
 void MainWindow::setBestBattery() {
+    ++telemetryGeneration;
+    toggleSyncIgnoreUntilMs = QDateTime::currentMSecsSinceEpoch() + 500;
     operate.setBatteryThreshold(60);
-    updateBatteryThreshold();
+    applyBatteryThresholdToUi(60);
 }
 
 void MainWindow::setHighPerformanceMode() {
+    ++telemetryGeneration;
     operate.setUserMode(user_mode::performance_mode);
-    updateUserMode();
+    applyUserModeToUi(user_mode::performance_mode);
 }
 
 void MainWindow::setBalancedMode() {
+    ++telemetryGeneration;
     operate.setUserMode(user_mode::balanced_mode);
-    updateUserMode();
+    applyUserModeToUi(user_mode::balanced_mode);
 }
 
 void MainWindow::setSilentMode() {
+    ++telemetryGeneration;
     operate.setUserMode(user_mode::silent_mode);
-    updateUserMode();
+    applyUserModeToUi(user_mode::silent_mode);
 }
 
 void MainWindow::setSuperBatteryMode() {
+    ++telemetryGeneration;
     operate.setUserMode(user_mode::super_battery_mode);
-    updateUserMode();
+    applyUserModeToUi(user_mode::super_battery_mode);
 }
 
 void MainWindow::setCoolerBoostState(bool enabled) const {
+    ++telemetryGeneration;
+    toggleSyncIgnoreUntilMs = QDateTime::currentMSecsSinceEpoch() + 500;
     operate.setCoolerBoostState(enabled);
-    updateCoolerBoostState();
+    applyCoolerBoostToUi(enabled);
 }
 
 QVector<int> MainWindow::getFan1SpeedValues() const {
@@ -986,8 +1049,11 @@ void MainWindow::on_customBatteryThresholdSpinBox_valueChanged(int arg1) {
 }
 
 void MainWindow::on_customBatteryApplyButton_clicked() {
-    operate.setBatteryThreshold(ui->customBatteryThresholdSpinBox->value());
-    updateBatteryThreshold();
+    int value = ui->customBatteryThresholdSpinBox->value();
+    ++telemetryGeneration;
+    toggleSyncIgnoreUntilMs = QDateTime::currentMSecsSinceEpoch() + 500;
+    operate.setBatteryThreshold(value);
+    applyBatteryThresholdToUi(value);
 }
 
 void MainWindow::on_ReadValueButton_clicked() {
@@ -1007,8 +1073,9 @@ void MainWindow::on_usbPowerShareCheckBox_clicked(bool checked) const {
 }
 
 void MainWindow::on_webCamCheckBox_clicked(bool checked) const {
+    ++telemetryGeneration;
+    toggleSyncIgnoreUntilMs = QDateTime::currentMSecsSinceEpoch() + 500;
     operate.setWebCamState(checked);
-    updateWebCamState();
 }
 
 void MainWindow::on_fnSuperSwapCheckBox_clicked(bool checked) const {
@@ -1016,8 +1083,7 @@ void MainWindow::on_fnSuperSwapCheckBox_clicked(bool checked) const {
 }
 
 void MainWindow::on_coolerBoostCheckBox_clicked(bool checked) const {
-    if (operate.getCoolerBoostState() != checked)
-        setCoolerBoostState(checked);
+    setCoolerBoostState(checked);
 }
 
 void MainWindow::on_keyboardBrightnessSlider_valueChanged(int value) const {
